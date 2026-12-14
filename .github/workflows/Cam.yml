@@ -9,24 +9,32 @@ on:
       device:
         description: "Codename device"
         default: "surya"
+      variant:
+        description: "Build variant"
+        default: "userdebug"
       local_manifest_url:
         description: "(Opsional) URL raw local_manifest.xml kalau pakai tree sendiri"
         default: ""
-      build_variant:
-        description: "Build variant"
-        default: "userdebug"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 350
 
+    env:
+      BRANCH: ${{ inputs.branch }}
+      DEVICE: ${{ inputs.device }}
+      VARIANT: ${{ inputs.variant }}
+      LM_URL: ${{ inputs.local_manifest_url }}
+      SRC: /home/runner/android
+
     steps:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 4096
-          swap-size-mb: 8192
+          root-reserve-mb: 12288
+          temp-reserve-mb: 1024
+          swap-size-mb: 4096
           build-mount-path: /home/runner/android
           remove-dotnet: "true"
           remove-android: "true"
@@ -34,21 +42,28 @@ jobs:
           remove-codeql: "true"
           remove-docker-images: "true"
 
-      - name: Fix ownership
+      - name: Cek disk (gagal cepat kalau kurang)
         run: |
-          sudo chown -R runner:runner /home/runner/android
-          df -h /home/runner/android
+          sudo chown -R runner:runner "$SRC"
+          df -h / "$SRC"
+          avail=$(df --output=avail -BG "$SRC" | tail -1 | tr -dc 0-9)
+          echo "Ruang build tersedia: ${avail}G"
+          if [ "$avail" -lt 45 ]; then
+            echo "::error::Ruang build cuma ${avail}G (<45G). Source LOS tidak akan muat."
+            exit 1
+          fi
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             git-core gnupg flex bison build-essential zip curl zlib1g-dev \
-            libc6-dev-i386 libncurses5 lib32ncurses5-dev x11proto-core-dev \
+            libc6-dev-i386 libncurses5 lib32ncurses-dev x11proto-core-dev \
             libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc \
-            unzip fontconfig python3 python-is-python3 rsync ccache bc \
-            libssl-dev lzop libxml2 openjdk-11-jdk-headless git-lfs
-          sudo curl -s https://storage.googleapis.com/git-repo-downloads/repo \
+            unzip fontconfig python3 python-is-python3 rsync bc libssl-dev \
+            lzop git-lfs
+          sudo apt-get clean
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
             -o /usr/local/bin/repo
           sudo chmod +x /usr/local/bin/repo
           git config --global user.name "builder"
@@ -60,62 +75,78 @@ jobs:
         working-directory: /home/runner/android
         run: |
           repo init -u https://github.com/LineageOS/android.git \
-            -b "${{ inputs.branch }}" --depth=1 --git-lfs --no-clone-bundle
+            -b "$BRANCH" -g default,-darwin --depth=1 --git-lfs --no-clone-bundle
 
       - name: Local manifest (opsional)
         if: ${{ inputs.local_manifest_url != '' }}
         working-directory: /home/runner/android
         run: |
           mkdir -p .repo/local_manifests
-          curl -fsSL "${{ inputs.local_manifest_url }}" \
-            -o .repo/local_manifests/local_manifest.xml
+          curl -fsSL "$LM_URL" -o .repo/local_manifests/local_manifest.xml
 
       - name: Repo sync
         working-directory: /home/runner/android
         run: |
+          ok=0
           for i in 1 2 3; do
-            repo sync -c -j8 --force-sync --no-clone-bundle --no-tags \
-              --optimized-fetch --prune && break
-            echo "Sync gagal, retry $i..."
-            sleep 15
+            if repo sync -c -j8 --force-sync --no-clone-bundle --no-tags \
+                 --optimized-fetch --prune; then
+              ok=1; break
+            fi
+            echo "Sync gagal, retry $i..."; sleep 20
           done
-          df -h /home/runner/android
+          [ "$ok" = 1 ] || { echo "::error::repo sync gagal 3x"; exit 1; }
+          df -h "$SRC"
 
-      - name: Setup device (breakfast)
+      - name: Breakfast (ambil device tree + vendor)
         working-directory: /home/runner/android
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
+          export LC_ALL=C
           source build/envsetup.sh
-          breakfast "${{ inputs.device }}" "${{ inputs.build_variant }}"
+          breakfast "$DEVICE" "$VARIANT"
+          if [ -z "$TARGET_PRODUCT" ]; then
+            echo "::error::breakfast gagal (device tidak ketemu / tree tidak lengkap)"
+            exit 1
+          fi
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT"
+          df -h "$SRC"
 
       - name: Build libcameraservice
         working-directory: /home/runner/android
-        env:
-          USE_CCACHE: "1"
-          CCACHE_EXEC: /usr/bin/ccache
-          CCACHE_DIR: /home/runner/android/.ccache
-          ALLOW_MISSING_DEPENDENCIES: "true"
-          LC_ALL: C
         run: |
-          ccache -M 10G
+          set +e
+          export LC_ALL=C
+          export ALLOW_MISSING_DEPENDENCIES=true
           source build/envsetup.sh
-          lunch "lineage_${{ inputs.device }}-${{ inputs.build_variant }}"
-          m libcameraservice -j"$(nproc)"
+          breakfast "$DEVICE" "$VARIANT" > /dev/null 2>&1
+          [ -n "$TARGET_PRODUCT" ] || { echo "::error::lunch gagal"; exit 1; }
+          m libcameraservice -j"$(nproc)" || exit 1
 
       - name: Collect output
-        if: always()
         working-directory: /home/runner/android
         run: |
           mkdir -p /home/runner/out_files
-          find out/target/product/${{ inputs.device }} \
-            -name "libcameraservice.so" -exec cp -v --parents {} /home/runner/out_files/ \; || true
-          ls -R /home/runner/out_files || true
+          find "out/target/product/$DEVICE" -name "libcameraservice.so" \
+            -not -path "*/symbols/*" -exec cp -v --parents {} /home/runner/out_files/ \;
+          test -n "$(find /home/runner/out_files -name libcameraservice.so)" \
+            || { echo "::error::libcameraservice.so tidak ditemukan"; exit 1; }
+          find /home/runner/out_files -name "*.so"
 
       - name: Upload libcameraservice
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: libcameraservice-${{ inputs.device }}
           path: /home/runner/out_files
-          if-no-files-found: warn
+
+      - name: Upload log error (kalau gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-log
+          path: |
+            /home/runner/android/out/error.log
+            /home/runner/android/out/verbose.log.gz
+          if-no-files-found: ignore
